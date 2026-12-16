@@ -2,105 +2,37 @@
 pipeline {
     agent any
 
-    options {
-        timestamps()
-        disableConcurrentBuilds()
+    environment {
+        DOCKER_IMAGE = "nilavarasan/prod"
+        CONTAINER = "guvi-prod"
+        PORT = "8081"
     }
 
-    environment {
-        DOCKER_IMAGE = 'nilavarasan/dev'
-        DOCKER_CREDENTIALS = 'dockerhub-creds'
-        SKIP_DEPLOYMENT = 'false'
+    options {
+        skipDefaultCheckout(true)
+        disableConcurrentBuilds()
+        timestamps()
     }
 
     stages {
 
-        stage('Checkout') {
+        stage('Checkout Master') {
             steps {
-                checkout scm
+                git branch: 'master',
+                    url: 'https://github.com/Nilaswathi/devops-projec-3.git'
 
                 sh '''
                     set -eu
-                    git checkout -B dev origin/dev
 
-                    echo "Building branch:"
-                    git branch --show-current
+                    test "$(git branch --show-current)" = "master"
 
-                    echo "Current commit:"
-                    git rev-parse --short HEAD
+                    echo "Production branch verified"
+                    echo "Commit: $(git rev-parse --short HEAD)"
                 '''
             }
         }
 
-        stage('Detect Changes') {
-            steps {
-                script {
-                    def previousCommit = sh(
-                        script: 'git rev-parse HEAD^',
-                        returnStdout: true
-                    ).trim()
-
-                    def changedFiles = sh(
-                        script: "git diff --name-only ${previousCommit} HEAD",
-                        returnStdout: true
-                    ).trim()
-
-                    echo "Changed files:\n${changedFiles}"
-
-                    def files = changedFiles ?
-                        changedFiles.split('\n') : []
-
-                    def applicationChanges = files.findAll {
-                        it && it != 'README.md' &&
-                        !it.endsWith('.md')
-                    }
-
-                    if (files.size() > 0 && applicationChanges.size() == 0) {
-                        env.SKIP_DEPLOYMENT = 'true'
-                        echo "Only documentation files changed. Skipping deployment."
-                    } else {
-                        echo "Application changes detected. Continue CI/CD."
-                    }
-                }
-            }
-        }
-
         stage('Build and Push') {
-            when {
-                expression {
-                    env.SKIP_DEPLOYMENT != 'true'
-                }
-            }
-
-            steps {
-                withCredentials([
-                    usernamePassword(
-                        credentialsId: 'dockerhub-creds',
-                        usernameVariable: 'DOCKERHUB_USER',
-                        passwordVariable: 'DOCKERHUB_TOKEN'
-                    )
-                ]) {
-                    sh '''
-                        set -eu
-                        set +x
-
-                        echo "$DOCKERHUB_TOKEN" | docker login \
-                            -u "$DOCKERHUB_USER" --password-stdin
-
-                        chmod +x build.sh
-                        ./build.sh dev "$BUILD_NUMBER"
-                    '''
-                }
-            }
-        }
-
-        stage('Deploy to GUVI') {
-            when {
-                expression {
-                    env.SKIP_DEPLOYMENT != 'true'
-                }
-            }
-
             steps {
                 withCredentials([
                     usernamePassword(
@@ -114,78 +46,170 @@ pipeline {
 
                         IMAGE="$DOCKER_IMAGE:$BUILD_NUMBER"
 
-                        echo "$DOCKERHUB_TOKEN" | docker login \
-                            -u "$DOCKERHUB_USER" --password-stdin
+                        echo "$DOCKERHUB_TOKEN" |
+                            docker login \
+                            -u "$DOCKERHUB_USER" \
+                            --password-stdin
+
+                        trap 'docker logout >/dev/null 2>&1 || true' EXIT
+
+                        echo "Building production image: $IMAGE"
+
+                        docker build -t "$IMAGE" .
+
+                        echo "Pushing production image: $IMAGE"
+
+                        docker push "$IMAGE"
+
+                        echo "Docker image pushed successfully"
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy Production') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'dockerhub-creds',
+                        usernameVariable: 'DOCKERHUB_USER',
+                        passwordVariable: 'DOCKERHUB_TOKEN'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+
+                        IMAGE="$DOCKER_IMAGE:$BUILD_NUMBER"
+
+                        # Docker Hub authentication
+                        echo "$DOCKERHUB_TOKEN" |
+                            docker login \
+                            -u "$DOCKERHUB_USER" \
+                            --password-stdin
+
+                        trap 'docker logout >/dev/null 2>&1 || true' EXIT
+
+                        # Pull private production image
+                        echo "Pulling image: $IMAGE"
 
                         docker pull "$IMAGE"
 
-                        docker rm -f guvi-candidate 2>/dev/null || true
+                        # Clean up previous candidate if present
+                        docker rm -f guvi-prod-candidate 2>/dev/null || true
+
+                        # Start candidate container
+                        echo "Starting production candidate"
 
                         docker run -d \
-                            --name guvi-candidate \
+                            --name guvi-prod-candidate \
                             "$IMAGE"
 
+                        # Candidate health check
                         HEALTHY=0
 
                         for i in $(seq 1 15); do
-                            if docker exec guvi-candidate \
+
+                            if docker exec guvi-prod-candidate \
                                 wget -qO- http://127.0.0.1/ >/dev/null; then
+
                                 HEALTHY=1
                                 break
                             fi
+
                             sleep 2
                         done
 
                         if [ "$HEALTHY" -ne 1 ]; then
-                            docker logs guvi-candidate || true
-                            docker rm -f guvi-candidate
-                            echo "Candidate health check failed."
+
+                            echo "Candidate health check failed"
+
+                            docker logs guvi-prod-candidate
+
+                            docker rm -f guvi-prod-candidate
+
                             exit 1
                         fi
 
-                        docker rm -f guvi-app-rollback 2>/dev/null || true
+                        echo "Candidate health check successful"
 
-                        docker stop guvi-app
-                        docker rename guvi-app guvi-app-rollback
+                        # Preserve existing production container
+                        docker rm -f guvi-prod-rollback 2>/dev/null || true
 
-                        if docker run -d \
-                            --name guvi-app \
-                            --restart always \
-                            -p 80:80 \
+                        if docker inspect guvi-prod >/dev/null 2>&1; then
+
+                            docker stop guvi-prod
+
+                            docker rename guvi-prod guvi-prod-rollback
+
+                        fi
+
+                        # Start new production container
+                        if ! docker run -d \
+                            --name guvi-prod \
+                            --restart unless-stopped \
+                            -p 8081:80 \
                             "$IMAGE"; then
 
-                            HEALTHY=0
+                            echo "Production startup failed - rolling back"
 
-                            for i in $(seq 1 15); do
-                                if docker exec guvi-app \
-                                    wget -qO- http://127.0.0.1/ >/dev/null; then
-                                    HEALTHY=1
-                                    break
-                                fi
-                                sleep 2
-                            done
+                            docker rm -f guvi-prod 2>/dev/null || true
 
-                            if [ "$HEALTHY" -eq 1 ]; then
-                                docker rm -f guvi-app-rollback
-                                docker rm -f guvi-candidate
-                                echo "GUVI deployment successful."
-                            else
-                                echo "New application failed. Rolling back."
-                                docker logs guvi-app || true
-                                docker rm -f guvi-app
-                                docker rename guvi-app-rollback guvi-app
-                                docker start guvi-app
-                                docker rm -f guvi-candidate
-                                exit 1
+                            if docker inspect guvi-prod-rollback >/dev/null 2>&1; then
+
+                                docker rename guvi-prod-rollback guvi-prod
+
+                                docker start guvi-prod
+
                             fi
 
-                        else
-                            echo "Deployment failed. Restoring previous app."
-                            docker rename guvi-app-rollback guvi-app
-                            docker start guvi-app
-                            docker rm -f guvi-candidate
+                            docker rm -f guvi-prod-candidate
+
                             exit 1
                         fi
+
+                        # Production health check
+                        HEALTHY=0
+
+                        for i in $(seq 1 15); do
+
+                            if docker exec guvi-prod \
+                                wget -qO- http://127.0.0.1/ >/dev/null; then
+
+                                HEALTHY=1
+                                break
+                            fi
+
+                            sleep 2
+                        done
+
+                        # Rollback if production health check fails
+                        if [ "$HEALTHY" -ne 1 ]; then
+
+                            echo "Production health check failed - rolling back"
+
+                            docker logs guvi-prod
+
+                            docker rm -f guvi-prod
+
+                            if docker inspect guvi-prod-rollback >/dev/null 2>&1; then
+
+                                docker rename guvi-prod-rollback guvi-prod
+
+                                docker start guvi-prod
+
+                            fi
+
+                            docker rm -f guvi-prod-candidate
+
+                            exit 1
+                        fi
+
+                        # Deployment successful
+                        docker rm -f guvi-prod-rollback 2>/dev/null || true
+
+                        docker rm -f guvi-prod-candidate
+
+                        echo "Production deployment successful"
                     '''
                 }
             }
@@ -193,22 +217,16 @@ pipeline {
     }
 
     post {
-        always {
-            sh 'docker logout || true'
-        }
-
         success {
-            script {
-                if (env.SKIP_DEPLOYMENT == 'true') {
-                    echo 'Documentation-only change. Deployment skipped successfully.'
-                } else {
-                    echo 'Project 3 development pipeline completed successfully!'
-                }
-            }
+            echo 'Production build, push and deployment successful!'
         }
 
         failure {
-            echo 'Project 3 pipeline failed. Check the console output.'
+            echo 'Production deployment failed. Check Console Output.'
+        }
+
+        always {
+            echo 'Production pipeline execution completed.'
         }
     }
 }
